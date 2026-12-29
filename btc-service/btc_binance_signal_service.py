@@ -33,6 +33,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BINANCE_SYMBOL = os.environ.get("BINANCE_SYMBOL", "BTCUSDT")
 BINANCE_INTERVAL = os.environ.get("BINANCE_INTERVAL", "5m")
 BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+BINANCE_TICKER_URL = "https://data-api.binance.vision/api/v3/ticker/price"
 CANDLE_LIMIT = 150
 
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
@@ -40,6 +41,8 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_MAX_RETRIES = max(1, int(os.environ.get("NTFY_MAX_RETRIES", "3")))
 NTFY_RETRY_DELAY_SECONDS = max(1, int(os.environ.get("NTFY_RETRY_DELAY_SECONDS", "5")))
 NTFY_MAX_BACKOFF_SECONDS = 30
+# A 429 cooldown is shared by all notification types and survives scan iterations.
+NTFY_COOLDOWN_FALLBACK_SECONDS = 300
 
 # Scan the market every 1 minute for tighter, more responsive entries.
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "60"))
@@ -72,6 +75,10 @@ class State:
         "updated": "--:--:-- UTC",
     }
     last_error = None
+    live_price = None
+    live_price_updated = None
+    live_price_age_seconds = None
+    ntfy_cooldown_until = 0.0
 
     # The currently "open" trade this service is tracking (from the last
     # BUY/SELL notification it sent). None if no trade is being tracked.
@@ -110,6 +117,12 @@ def fetch_klines(symbol=BINANCE_SYMBOL, interval=BINANCE_INTERVAL, limit=CANDLE_
     with urllib.request.urlopen(req, timeout=15) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
 
+    # Binance returns the currently-forming candle as the final row. Exclude it.
+    now_ms = int(time.time() * 1000)
+    raw = [row for row in raw if int(row[6]) < now_ms]
+    if len(raw) < (SWING_LOOKBACK * 2 + 5):
+        raise RuntimeError("Insufficient closed Binance candles after filtering the live candle.")
+
     candles = []
     for row in raw:
         candles.append({
@@ -122,6 +135,18 @@ def fetch_klines(symbol=BINANCE_SYMBOL, interval=BINANCE_INTERVAL, limit=CANDLE_
             "close_time": row[6],
         })
     return candles
+
+
+def fetch_live_price(symbol=BINANCE_SYMBOL):
+    """Fetch the independent Binance ticker price; caller timestamps receipt."""
+    url = f"{BINANCE_TICKER_URL}?symbol={symbol}"
+    req = urllib.request.Request(url, headers={"User-Agent": "gti-ai-render/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    price = float(payload["price"])
+    if not (price > 0.0):
+        raise RuntimeError("Binance ticker returned a non-positive live price.")
+    return price
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +359,7 @@ def _record_ntfy_result(status, attempts, error=None, http_status=None):
     data["last_error"] = str(error) if error else None
     data["last_http_status"] = http_status
     data["last_attempt_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    if status == "delivered":
+    if status == "accepted":
         data["successes"] += 1
         data["last_success_at"] = data["last_attempt_at"]
     else:
@@ -345,73 +370,50 @@ def send_ntfy(title, message, priority="3", tag="hourglass"):
     if not NTFY_TOPIC:
         error = "NTFY_TOPIC is missing; refusing to send to an unintended default topic."
         print(f"[NTFY CONFIG ERROR] {error}")
-        _record_ntfy_result("configuration_error", 0, error=error)
+        _record_ntfy_result("rejected", 0, error=error)
+        return False
+
+    # Never hammer ntfy after a server-issued rate limit. The cooldown is
+    # shared by entries and exits and checked on every subsequent scan.
+    now_ts = time.time()
+    if now_ts < State.ntfy_cooldown_until:
+        remaining = State.ntfy_cooldown_until - now_ts
+        print(f"[NTFY COOLDOWN] Suppressed notification; retry in {remaining:.1f}s")
         return False
 
     url = f"{NTFY_SERVER}/{NTFY_TOPIC}"
-    last_error = None
-    last_http_status = None
-    attempts_made = 0
-
-    for attempt in range(1, NTFY_MAX_RETRIES + 1):
-        attempts_made = attempt
-        req = urllib.request.Request(
-            url,
-            data=message.encode("utf-8"),
-            method="POST",
-            headers={"Title": title, "Priority": priority, "Tags": tag},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                print(f"[NTFY] Accepted by {NTFY_SERVER}/{NTFY_TOPIC} — HTTP {resp.status} (attempt {attempt})")
-                _record_ntfy_result("delivered", attempt, http_status=resp.status)
-                return True
-        except urllib.error.HTTPError as exc:
-            last_error, last_http_status = exc, exc.code
-            if exc.code == 429:
-                State.ntfy_delivery["rate_limited"] += 1
-                retry_after = _retry_after_seconds((exc.headers or {}).get("Retry-After"))
-                delay = retry_after if retry_after is not None else min(
-                    NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                    NTFY_MAX_BACKOFF_SECONDS,
-                )
-                print(f"[NTFY 429] Rate limited (attempt {attempt}/{NTFY_MAX_RETRIES}); retry delay={delay:.1f}s")
-                if delay > NTFY_MAX_BACKOFF_SECONDS:
-                    print("[NTFY 429] Retry-After exceeds wait limit; stopping retries.")
-                    break
-                if attempt < NTFY_MAX_RETRIES:
-                    time.sleep(delay)
-                    continue
-            elif exc.code in (408, 425, 500, 502, 503, 504):
-                delay = min(
-                    NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                    NTFY_MAX_BACKOFF_SECONDS,
-                )
-                print(f"[NTFY HTTP {exc.code}] Retryable failure; attempt {attempt}/{NTFY_MAX_RETRIES}, wait={delay}s")
-                if attempt < NTFY_MAX_RETRIES:
-                    time.sleep(delay)
-                    continue
-            else:
-                print(f"[NTFY HTTP {exc.code}] Non-retryable delivery failure: {exc}")
-                break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_error = exc
-            delay = min(
-                NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                NTFY_MAX_BACKOFF_SECONDS,
-            )
-            print(f"[NTFY NETWORK ERROR] Attempt {attempt}/{NTFY_MAX_RETRIES} failed: {exc}")
-            if attempt < NTFY_MAX_RETRIES:
-                time.sleep(delay)
-                continue
-        except Exception as exc:
-            last_error = exc
-            print(f"[NTFY ERROR] Unexpected non-retryable failure: {exc}")
-            break
-
-    print(f"[NTFY ERROR] Delivery failed after {attempts_made} attempt(s).")
-    _record_ntfy_result("failed", attempts_made, error=last_error, http_status=last_http_status)
-    return False
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        method="POST",
+        headers={"Title": title, "Priority": priority, "Tags": tag},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"[NTFY] Accepted by {NTFY_SERVER}/{NTFY_TOPIC} — HTTP {resp.status}")
+            _record_ntfy_result("accepted", 1, http_status=resp.status)
+            return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            State.ntfy_delivery["rate_limited"] += 1
+            retry_after = _retry_after_seconds((exc.headers or {}).get("Retry-After"))
+            cooldown = retry_after if retry_after is not None else NTFY_COOLDOWN_FALLBACK_SECONDS
+            cooldown = max(NTFY_COOLDOWN_FALLBACK_SECONDS, cooldown)
+            State.ntfy_cooldown_until = time.time() + cooldown
+            print(f"[NTFY 429] Rejected; global cooldown={cooldown:.1f}s")
+            _record_ntfy_result("rejected", 1, error="HTTP 429 rate limited", http_status=429)
+        else:
+            _record_ntfy_result("rejected", 1, error=exc, http_status=exc.code)
+            print(f"[NTFY HTTP {exc.code}] Rejected notification: {exc}")
+        return False
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _record_ntfy_result("unknown", 1, error=exc)
+        print(f"[NTFY UNKNOWN] Network outcome cannot be confirmed: {exc}")
+        return False
+    except Exception as exc:
+        _record_ntfy_result("unknown", 1, error=exc)
+        print(f"[NTFY UNKNOWN] Unexpected outcome cannot be confirmed: {exc}")
+        return False
 
 
 def send_entry_notification(signal):
@@ -503,11 +505,16 @@ def scan_once():
     try:
         candles = fetch_klines()
         result = analyze(candles)
-        current_price = candles[-1]["close"]
-        now = datetime.now(timezone.utc)
+        current_price = fetch_live_price()
+        received_at = datetime.now(timezone.utc)
+        received_ts = time.time()
+        now = received_at
         result["updated"] = now.strftime("%Y-%m-%d %H:%M:%S UTC")
 
         with State.lock:
+            State.live_price = current_price
+            State.live_price_updated = received_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            State.live_price_age_seconds = 0.0
             State.last_signal = result
             State.last_error = None
 
@@ -601,6 +608,15 @@ class ServiceHandler(BaseHTTPRequestHandler):
                     "last_closed_trade": State.last_closed_trade,
                     "last_entry_notification": State.last_entry_notification,
                     "ntfy_delivery": State.ntfy_delivery,
+                    "live_price": State.live_price,
+                    "live_price_updated": State.live_price_updated,
+                    "live_price_age_seconds": (
+                        max(0.0, time.time() - datetime.strptime(
+                            State.live_price_updated, "%Y-%m-%d %H:%M:%S UTC"
+                        ).replace(tzinfo=timezone.utc).timestamp())
+                        if State.live_price_updated else None
+                    ),
+                    "ntfy_cooldown_remaining_seconds": max(0.0, State.ntfy_cooldown_until - time.time()),
                     "updated": State.last_signal["updated"],
                 })
             return
