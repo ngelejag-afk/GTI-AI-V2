@@ -133,8 +133,9 @@ def _supabase_rpc(function_name, payload=None, timeout=10):
     req = urllib.request.Request(
         url, data=body, method="POST",
         headers={
+            # New sb_secret_* API keys are not JWTs. Send them only as
+            # the apikey credential; never put them in Authorization: Bearer.
             "apikey": SUPABASE_SERVICE_ROLE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         },
