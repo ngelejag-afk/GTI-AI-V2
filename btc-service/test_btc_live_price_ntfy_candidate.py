@@ -1,11 +1,17 @@
+import importlib.util
 import io
 import json
+import pathlib
 import time
 import unittest
 import urllib.error
 from unittest.mock import patch
 
-import btc_binance_signal_service as service
+# Load the candidate beside this test, not the different root-level module.
+MODULE_PATH = pathlib.Path(__file__).resolve().with_name("btc_binance_signal_service.py")
+SPEC = importlib.util.spec_from_file_location("gti_btc_candidate_under_test", MODULE_PATH)
+service = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(service)
 
 
 class _Response:
@@ -29,6 +35,9 @@ class LivePriceAndNotificationTests(unittest.TestCase):
         service.State.live_price_updated = None
         service.State.live_price_age_seconds = None
         service.State.ntfy_cooldown_until = 0.0
+        service.State.active_trade = None
+        service.State.pending_exit = None
+        service.State.last_closed_trade = None
         service.State.ntfy_delivery = {
             "successes": 0, "failures": 0, "rate_limited": 0,
             "last_status": "never", "last_http_status": None,
@@ -105,6 +114,34 @@ class LivePriceAndNotificationTests(unittest.TestCase):
             "CONFIDENCE_BELOW_MINIMUM",
         )
         self.assertIsNone(service.State.active_trade)
+
+    def test_exit_failure_remains_pending_until_accepted_after_retrace(self):
+        service.State.active_trade = {
+            "symbol": "BTCUSD", "direction": "SELL", "entry": 48000.0,
+            "stop_loss": 48100.0, "take_profit": 47800.0,
+            "opened_at": "test", "entry_notified": True,
+        }
+        with patch.object(service, "send_exit_notification", side_effect=[False, True]) as sender:
+            self.assertFalse(service.check_active_trade(48100.0))
+            self.assertIsNotNone(service.State.active_trade)
+            self.assertEqual(service.State.pending_exit["outcome"], "SL_HIT")
+            self.assertTrue(service.check_active_trade(48020.0))
+        self.assertEqual(sender.call_count, 2)
+        self.assertIsNone(service.State.active_trade)
+        self.assertIsNone(service.State.pending_exit)
+        self.assertTrue(service.State.last_closed_trade["notified"])
+
+    def test_take_profit_exit_closes_only_after_acceptance(self):
+        service.State.active_trade = {
+            "symbol": "BTCUSD", "direction": "BUY", "entry": 48000.0,
+            "stop_loss": 47900.0, "take_profit": 48200.0,
+            "opened_at": "test", "entry_notified": True,
+        }
+        with patch.object(service, "send_exit_notification", return_value=True) as sender:
+            self.assertTrue(service.check_active_trade(48200.0))
+            self.assertFalse(service.check_active_trade(48250.0))
+        sender.assert_called_once()
+        self.assertEqual(service.State.last_closed_trade["outcome"], "TP_HIT")
 
     def test_at_minimum_confidence_can_be_authorized(self):
         signal, sender = self._run_entry_scan(80.0)
