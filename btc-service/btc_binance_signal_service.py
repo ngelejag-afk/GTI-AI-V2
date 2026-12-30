@@ -88,6 +88,7 @@ class State:
     # Record of how the most recent trade ended, so the outcome is
     # visible via /health even if the push notification itself failed
     # to reach the phone.
+    pending_exit = None
     last_closed_trade = None
 
     # Separate successful notification and retry timestamps.
@@ -454,13 +455,12 @@ def send_exit_notification(trade, outcome, current_price):
 # Trade tracking — checks the open trade against the latest price every scan
 # ---------------------------------------------------------------------------
 def check_active_trade(current_price):
-    """Returns True if the trade closed this scan (TP/SL hit)."""
+    """Returns True only when a triggered exit notification is accepted."""
     trade = State.active_trade
     if not trade:
         return False
 
     outcome = None
-
     if trade["direction"] == "BUY":
         if current_price <= trade["stop_loss"]:
             outcome = "SL_HIT"
@@ -472,31 +472,44 @@ def check_active_trade(current_price):
         elif current_price <= trade["take_profit"]:
             outcome = "TP_HIT"
 
-    if outcome:
-        print(f"[TRADE] {outcome} — {trade['direction']} @ {trade['entry']} (price {current_price})")
-
-        # Any failure in send_exit_notification (network issue, encoding
-        # bug, etc.) must NEVER leave active_trade permanently stuck —
-        # that would silently block all future signals forever. The
-        # trade is always closed and recorded regardless of whether the
-        # push notification itself succeeded.
-        delivered = False
-        try:
-            delivered = send_exit_notification(trade, outcome, current_price)
-        except Exception as exc:
-            print(f"[NTFY ERROR] send_exit_notification crashed: {exc}")
-
-        State.last_closed_trade = {
-            **trade,
+    # Preserve the trigger across price retracements. This is in-memory
+    # protection only; it is not durable across process restarts.
+    if State.pending_exit is None and outcome:
+        State.pending_exit = {
+            "trade": dict(trade),
             "outcome": outcome,
             "exit_price": current_price,
-            "notified": delivered,
-            "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "triggered_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
-        State.active_trade = None
-        return True
+        print(f"[TRADE] {outcome} — {trade['direction']} @ {trade['entry']} (price {current_price})")
 
-    return False
+    pending = State.pending_exit
+    if pending is None:
+        return False
+
+    try:
+        delivered = send_exit_notification(
+            pending["trade"], pending["outcome"], pending["exit_price"]
+        )
+    except Exception as exc:
+        delivered = False
+        print(f"[NTFY ERROR] send_exit_notification crashed: {exc}")
+
+    if not delivered:
+        print("[EXIT PENDING] ntfy did not accept exit; retaining trade and retrying next scan.")
+        return False
+
+    State.last_closed_trade = {
+        **pending["trade"],
+        "outcome": pending["outcome"],
+        "exit_price": pending["exit_price"],
+        "notified": True,
+        "triggered_at": pending["triggered_at"],
+        "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    State.pending_exit = None
+    State.active_trade = None
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +636,7 @@ class ServiceHandler(BaseHTTPRequestHandler):
                     "last_error": State.last_error,
                     "active_trade": State.active_trade,
                     "last_closed_trade": State.last_closed_trade,
+                    "pending_exit": State.pending_exit,
                     "last_entry_notification": State.last_entry_notification,
                     "ntfy_delivery": State.ntfy_delivery,
                     "live_price": State.live_price,
