@@ -567,6 +567,9 @@ def send_ntfy(title, message, priority="3", tag="hourglass"):
             cooldown = retry_after if retry_after is not None else NTFY_COOLDOWN_FALLBACK_SECONDS
             cooldown = max(NTFY_COOLDOWN_FALLBACK_SECONDS, cooldown)
             State.ntfy_cooldown_until = time.time() + cooldown
+            # Persist the absolute deadline so restart cannot erase Retry-After.
+            if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+                print("[NTFY 429] Cooldown persistence failed; durable mode is unhealthy.")
             print(f"[NTFY 429] Rejected; global cooldown={cooldown:.1f}s")
             _record_ntfy_result("rejected", 1, error="HTTP 429 rate limited", http_status=429)
         else:
@@ -652,6 +655,20 @@ def check_active_trade(current_price):
     if pending is None:
         return False
 
+    # Persist the exit event before contacting ntfy. Stable event identity and
+    # the unique outbox key suppress duplicate event creation across restarts.
+    if PERSISTENCE_CONFIGURED:
+        try:
+            persist_pending_exit(pending)
+            if not persist_runtime_state():
+                raise RuntimeError(PERSISTENCE_ERROR or "runtime snapshot persistence failed")
+        except Exception as exc:
+            print(f"[EXIT DURABILITY BLOCK] Exit retained; notification not sent: {exc}")
+            return False
+    elif DURABLE_STATE_REQUIRED:
+        print("[EXIT DURABILITY BLOCK] Supabase is required but unavailable.")
+        return False
+
     try:
         delivered = send_exit_notification(
             pending["trade"], pending["outcome"], pending["exit_price"]
@@ -660,9 +677,23 @@ def check_active_trade(current_price):
         delivered = False
         print(f"[NTFY ERROR] send_exit_notification crashed: {exc}")
 
+    if PERSISTENCE_CONFIGURED and pending.get("event_id"):
+        try:
+            persist_exit_attempt(pending["event_id"], None if delivered else "ntfy not accepted")
+        except Exception as exc:
+            print(f"[OUTBOX UPDATE ERROR] Could not record attempt: {exc}")
+            return False
+
     if not delivered:
         print("[EXIT PENDING] ntfy did not accept exit; retaining trade and retrying next scan.")
         return False
+
+    if PERSISTENCE_CONFIGURED:
+        try:
+            persist_exit_accepted(pending["event_id"])
+        except Exception as exc:
+            print(f"[EXIT ACCEPTANCE DURABILITY ERROR] Retaining pending exit for retry: {exc}")
+            return False
 
     State.last_closed_trade = {
         **pending["trade"],
@@ -674,6 +705,10 @@ def check_active_trade(current_price):
     }
     State.pending_exit = None
     State.active_trade = None
+    if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+        # The outbox acceptance is durable; runtime snapshot can be rebuilt
+        # from accepted outbox plus prior state on next reconciliation.
+        print("[DURABLE STATE WARNING] Exit accepted in outbox; runtime snapshot update failed.")
     return True
 
 
@@ -712,8 +747,12 @@ def scan_once():
             #    always fires immediately, bypassing the notify throttle.
             check_active_trade(current_price)
 
-            # 2. Consider a new entry notification.
-            if result["entry_authorized"] and State.active_trade is None:
+            # 2. Consider a new entry notification. Fail closed when durable
+            # state is required but not configured or currently unavailable.
+            durability_ok = (not DURABLE_STATE_REQUIRED) or (
+                PERSISTENCE_CONFIGURED and PERSISTENCE_HEALTHY
+            )
+            if result["entry_authorized"] and State.active_trade is None and durability_ok:
                 current_ts = time.time()
                 since_success = current_ts - State.last_signal_notify_ts
                 since_attempt = current_ts - State.last_signal_attempt_ts
@@ -749,6 +788,8 @@ def scan_once():
                             "opened_at": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
                             "entry_notified": True,
                         }
+                        if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+                            print("[ENTRY DURABILITY ERROR] Active trade could not be persisted.")
                     else:
                         print("[TRADE TRACKING] Notification failed; no active trade created.")
 
@@ -756,6 +797,8 @@ def scan_once():
                     print("[THROTTLE] Successful notification cooldown is active.")
                 else:
                     print("[RETRY THROTTLE] Waiting for the next scan interval.")
+            elif result["entry_authorized"] and not durability_ok:
+                print("[ENTRY BLOCKED] Durable state unavailable; refusing new entry.")
             elif result["decision"] in ("BUY", "SELL") and not result["entry_authorized"]:
                 print(
                     f"[ENTRY BLOCKED] {result['decision']} confidence "
@@ -813,6 +856,10 @@ class ServiceHandler(BaseHTTPRequestHandler):
                         if State.live_price_updated else None
                     ),
                     "ntfy_cooldown_remaining_seconds": max(0.0, State.ntfy_cooldown_until - time.time()),
+                    "durable_state_configured": PERSISTENCE_CONFIGURED,
+                    "durable_state_required": DURABLE_STATE_REQUIRED,
+                    "durable_state_healthy": PERSISTENCE_HEALTHY,
+                    "durable_state_error": PERSISTENCE_ERROR,
                     "updated": State.last_signal["updated"],
                 })
             return
@@ -846,6 +893,14 @@ def main():
     print(f"Entry notify every: min {MIN_SIGNAL_NOTIFY_INTERVAL_SECONDS}s apart")
     print(f"NTFY topic        : {NTFY_TOPIC}")
     print("=" * 60)
+
+    if DURABLE_STATE_REQUIRED and not PERSISTENCE_CONFIGURED:
+        raise RuntimeError("GTI_REQUIRE_DURABLE_STATE is enabled but Supabase URL/key are missing.")
+    if PERSISTENCE_CONFIGURED:
+        restore_runtime_state()
+        print("[DURABLE STATE] Supabase state restored successfully.")
+    elif DURABLE_STATE_REQUIRED:
+        raise RuntimeError("Durable state required; refusing to start.")
 
     scanner_thread = threading.Thread(target=scan_loop, daemon=True)
     scanner_thread.start()
