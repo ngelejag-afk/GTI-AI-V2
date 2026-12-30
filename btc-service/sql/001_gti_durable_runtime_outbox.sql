@@ -55,6 +55,11 @@ as $$
             ) order by created_at)
             from public.gti_notification_outbox
             where status = 'pending'
+        ), '[]'::jsonb),
+        'accepted_exit_ids', coalesce((
+            select jsonb_agg(event_id order by accepted_at desc)
+            from public.gti_notification_outbox
+            where status = 'accepted'
         ), '[]'::jsonb)
     );
 $$;
