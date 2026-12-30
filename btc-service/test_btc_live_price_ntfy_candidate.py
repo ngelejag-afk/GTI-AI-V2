@@ -63,6 +63,46 @@ class LivePriceAndNotificationTests(unittest.TestCase):
         self.assertEqual(len(candles), 12)
         self.assertTrue(all(c["close_time"] < now_ms for c in candles))
 
+    def test_http_2xx_is_recorded_as_accepted(self):
+        service.NTFY_TOPIC = "test-topic"
+        response = _Response({}, status=201)
+        with patch.object(service.urllib.request, "urlopen", return_value=response):
+            self.assertTrue(service.send_ntfy("BTCUSD SELL", "entry body"))
+        self.assertEqual(service.State.ntfy_delivery["last_status"], "accepted")
+        self.assertEqual(service.State.ntfy_delivery["last_http_status"], 201)
+        self.assertEqual(service.State.ntfy_delivery["successes"], 1)
+
+    def test_sell_entry_notification_uses_sell_title_and_direction(self):
+        signal = {
+            "symbol": "BTCUSD", "decision": "SELL", "direction": "SELL",
+            "confidence": 85.0, "market_bias": "Bearish",
+            "entry": 48000.0, "stop_loss": 48100.0, "take_profit": 47800.0,
+            "confluences": ["BOS_BEARISH", "ORDER_BLOCK", "FVG", "LIQUIDITY_SWEEP"],
+        }
+        with patch.object(service, "send_ntfy", return_value=True) as sender:
+            self.assertTrue(service.send_entry_notification(signal))
+        args, kwargs = sender.call_args
+        self.assertEqual(args[0], "BTCUSD SELL")
+        self.assertIn("Direction: SELL", args[1])
+        self.assertIn("Confidence: 85.0%", args[1])
+        self.assertIn("Entry: 48000.00  SL: 48100.00  TP: 47800.00", args[1])
+        self.assertEqual(kwargs["priority"], "5")
+        self.assertEqual(kwargs["tag"], "chart_with_downwards_trend")
+
+    def test_take_profit_exit_notification_uses_tp_hit_label(self):
+        trade = {
+            "symbol": "BTCUSD", "direction": "SELL", "entry": 48000.0,
+            "stop_loss": 48100.0, "take_profit": 47800.0,
+        }
+        with patch.object(service, "send_ntfy", return_value=True) as sender:
+            self.assertTrue(service.send_exit_notification(trade, "TP_HIT", 47790.0))
+        args, kwargs = sender.call_args
+        self.assertEqual(args[0], "BTCUSD TAKE PROFIT HIT")
+        self.assertIn("TAKE PROFIT HIT", args[1])
+        self.assertIn("Trade: SELL opened at 48000.00", args[1])
+        self.assertEqual(kwargs["priority"], "5")
+        self.assertEqual(kwargs["tag"], "moneybag")
+
     def test_http_429_sets_global_retry_after_cooldown(self):
         service.NTFY_TOPIC = "test-topic"
         headers = {"Retry-After": "3600"}
