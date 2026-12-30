@@ -16,6 +16,7 @@ reached the phone.
 
 import os
 import json
+import hashlib
 import time
 import threading
 import urllib.request
@@ -43,6 +44,13 @@ NTFY_RETRY_DELAY_SECONDS = max(1, int(os.environ.get("NTFY_RETRY_DELAY_SECONDS",
 NTFY_MAX_BACKOFF_SECONDS = 30
 # A 429 cooldown is shared by all notification types and survives scan iterations.
 NTFY_COOLDOWN_FALLBACK_SECONDS = 300
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+DURABLE_STATE_REQUIRED = os.environ.get("GTI_REQUIRE_DURABLE_STATE", "false").lower() in ("1", "true", "yes")
+PERSISTENCE_CONFIGURED = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+PERSISTENCE_HEALTHY = not DURABLE_STATE_REQUIRED and not PERSISTENCE_CONFIGURED
+PERSISTENCE_ERROR = None
 
 # Scan the market every 1 minute for tighter, more responsive entries.
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "60"))
@@ -107,6 +115,163 @@ class State:
         "last_success_at": None,
     }
     last_entry_notification = None
+
+
+# ---------------------------------------------------------------------------
+# Supabase durable state + transactional notification outbox
+# ---------------------------------------------------------------------------
+def _supabase_rpc(function_name, payload=None, timeout=10):
+    if not PERSISTENCE_CONFIGURED:
+        raise RuntimeError("Supabase durable persistence is not configured.")
+    if not SUPABASE_URL.startswith("https://"):
+        raise RuntimeError("SUPABASE_URL must be the project HTTPS base URL.")
+    base = SUPABASE_URL
+    if base.endswith("/rest/v1"):
+        base = base[:-len("/rest/v1")]
+    url = f"{base}/rest/v1/rpc/{function_name}"
+    body = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={
+            "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        raw = response.read()
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+
+def _utc_iso_from_epoch(epoch):
+    if not epoch:
+        return None
+    return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
+
+
+def _epoch_from_utc_iso(value):
+    if not value:
+        return 0.0
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _runtime_snapshot():
+    return {
+        "active_trade": State.active_trade,
+        "pending_exit": State.pending_exit,
+        "last_closed_trade": State.last_closed_trade,
+        "last_entry_notification": State.last_entry_notification,
+        "last_signal_notify_ts": State.last_signal_notify_ts,
+        "last_signal_attempt_ts": State.last_signal_attempt_ts,
+        "ntfy_delivery": State.ntfy_delivery,
+    }
+
+
+def persist_runtime_state():
+    global PERSISTENCE_HEALTHY, PERSISTENCE_ERROR
+    if not PERSISTENCE_CONFIGURED:
+        if DURABLE_STATE_REQUIRED:
+            PERSISTENCE_HEALTHY = False
+            PERSISTENCE_ERROR = "Supabase durable persistence is required but not configured."
+            return False
+        return True
+    try:
+        _supabase_rpc("gti_runtime_save", {
+            "p_state": _runtime_snapshot(),
+            "p_ntfy_cooldown_until": _utc_iso_from_epoch(State.ntfy_cooldown_until),
+        })
+        PERSISTENCE_HEALTHY = True
+        PERSISTENCE_ERROR = None
+        return True
+    except Exception as exc:
+        PERSISTENCE_HEALTHY = False
+        PERSISTENCE_ERROR = str(exc)
+        print(f"[DURABLE STATE ERROR] Save failed: {exc}")
+        return False
+
+
+def restore_runtime_state():
+    global PERSISTENCE_HEALTHY, PERSISTENCE_ERROR
+    if not PERSISTENCE_CONFIGURED:
+        if DURABLE_STATE_REQUIRED:
+            PERSISTENCE_HEALTHY = False
+            PERSISTENCE_ERROR = "Supabase durable persistence is required but not configured."
+            raise RuntimeError(PERSISTENCE_ERROR)
+        PERSISTENCE_HEALTHY = True
+        return {"restored": False, "configured": False}
+    try:
+        data = _supabase_rpc("gti_runtime_load") or {}
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        saved = data.get("state") or {}
+        State.active_trade = saved.get("active_trade")
+        State.pending_exit = saved.get("pending_exit")
+        State.last_closed_trade = saved.get("last_closed_trade")
+        State.last_entry_notification = saved.get("last_entry_notification")
+        State.last_signal_notify_ts = float(saved.get("last_signal_notify_ts") or 0.0)
+        State.last_signal_attempt_ts = float(saved.get("last_signal_attempt_ts") or 0.0)
+        if saved.get("ntfy_delivery"):
+            State.ntfy_delivery.update(saved["ntfy_delivery"])
+        State.ntfy_cooldown_until = _epoch_from_utc_iso(data.get("ntfy_cooldown_until"))
+        # Rehydrate any durable outbox event even if the state snapshot was
+        # written immediately before a process crash.
+        pending = data.get("pending_exits") or []
+        if pending and State.pending_exit is None:
+            item = pending[0]
+            payload = item.get("payload") or {}
+            State.pending_exit = {
+                **payload,
+                "event_id": item.get("event_id"),
+                "trade_id": item.get("trade_id"),
+            }
+            if State.active_trade is None:
+                State.active_trade = State.pending_exit.get("trade")
+        PERSISTENCE_HEALTHY = True
+        PERSISTENCE_ERROR = None
+        return {"restored": True, "pending_exits": len(pending)}
+    except Exception as exc:
+        PERSISTENCE_HEALTHY = False
+        PERSISTENCE_ERROR = str(exc)
+        print(f"[DURABLE STATE ERROR] Restore failed: {exc}")
+        raise
+
+
+def _exit_event_identity(pending):
+    trade = pending["trade"]
+    stable = "|".join(str(trade.get(k, "")) for k in
+                      ("symbol", "direction", "entry", "opened_at"))
+    raw = f"{stable}|{pending['outcome']}|{pending['triggered_at']}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def persist_pending_exit(pending):
+    event_id = pending.get("event_id") or _exit_event_identity(pending)
+    trade = pending["trade"]
+    trade_id = hashlib.sha256(
+        "|".join(str(trade.get(k, "")) for k in
+                 ("symbol", "direction", "entry", "opened_at")).encode("utf-8")
+    ).hexdigest()
+    payload = {k: v for k, v in pending.items() if k not in ("event_id", "trade_id")}
+    _supabase_rpc("gti_exit_enqueue", {
+        "p_event_id": event_id, "p_trade_id": trade_id, "p_payload": payload,
+    })
+    pending["event_id"] = event_id
+    pending["trade_id"] = trade_id
+    return event_id
+
+
+def persist_exit_attempt(event_id, error=None):
+    _supabase_rpc("gti_exit_attempt", {"p_event_id": event_id, "p_error": error})
+
+
+def persist_exit_accepted(event_id):
+    _supabase_rpc("gti_exit_accept", {"p_event_id": event_id})
 
 
 # ---------------------------------------------------------------------------
