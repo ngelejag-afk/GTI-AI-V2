@@ -73,6 +73,46 @@ class LivePriceAndNotificationTests(unittest.TestCase):
             self.assertFalse(service.send_ntfy("test", "body"))
         self.assertEqual(service.State.ntfy_delivery["last_status"], "unknown")
 
+    def _run_entry_scan(self, confidence):
+        service.State.active_trade = None
+        service.State.last_signal_notify_ts = 0.0
+        service.State.last_signal_attempt_ts = 0.0
+        signal = {
+            "symbol": "BTCUSD",
+            "decision": "BUY",
+            "direction": "BUY",
+            "confidence": confidence,
+            "market_bias": "Bullish",
+            "entry": 48000.0,
+            "stop_loss": 47900.0,
+            "take_profit": 48200.0,
+            "confluences": ["BOS_BULLISH", "ORDER_BLOCK", "FVG"],
+        }
+        with patch.object(service, "fetch_klines", return_value=[]), \\
+             patch.object(service, "analyze", return_value=signal), \\
+             patch.object(service, "fetch_live_price", return_value=48000.0), \\
+             patch.object(service, "send_entry_notification", return_value=True) as sender:
+            service.scan_once()
+        return signal, sender
+
+    def test_below_minimum_confidence_is_blocked_from_notification_and_trade(self):
+        self.assertEqual(service.MIN_CONFIDENCE, 80.0)
+        signal, sender = self._run_entry_scan(70.0)
+        sender.assert_not_called()
+        self.assertFalse(service.State.last_signal["entry_authorized"])
+        self.assertEqual(
+            service.State.last_signal["authorization_reason"],
+            "CONFIDENCE_BELOW_MINIMUM",
+        )
+        self.assertIsNone(service.State.active_trade)
+
+    def test_at_minimum_confidence_can_be_authorized(self):
+        signal, sender = self._run_entry_scan(80.0)
+        sender.assert_called_once()
+        self.assertTrue(service.State.last_signal["entry_authorized"])
+        self.assertEqual(service.State.last_signal["authorization_reason"], "AUTHORIZED")
+        self.assertIsNotNone(service.State.active_trade)
+
 
 if __name__ == "__main__":
     unittest.main()
