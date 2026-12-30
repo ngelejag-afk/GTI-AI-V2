@@ -88,9 +88,9 @@ class LivePriceAndNotificationTests(unittest.TestCase):
             "take_profit": 48200.0,
             "confluences": ["BOS_BULLISH", "ORDER_BLOCK", "FVG"],
         }
-        with patch.object(service, "fetch_klines", return_value=[]), \\
-             patch.object(service, "analyze", return_value=signal), \\
-             patch.object(service, "fetch_live_price", return_value=48000.0), \\
+        with patch.object(service, "fetch_klines", return_value=[]), \
+             patch.object(service, "analyze", return_value=signal), \
+             patch.object(service, "fetch_live_price", return_value=48000.0), \
              patch.object(service, "send_entry_notification", return_value=True) as sender:
             service.scan_once()
         return signal, sender
