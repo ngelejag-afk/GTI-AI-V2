@@ -90,8 +90,9 @@ class SupabaseDurabilityTests(unittest.TestCase):
             "outcome": "TP_HIT", "exit_price": 92000.0,
             "triggered_at": "2026-12-30 10:00:00 UTC",
         }
-        first = service.persist_pending_exit(dict(pending))
-        second = service.persist_pending_exit(dict(pending))
+        with patch.object(service, "_supabase_rpc", return_value=None):
+            first = service.persist_pending_exit(dict(pending))
+            second = service.persist_pending_exit(dict(pending))
         self.assertEqual(first, second)
 
     def test_required_persistence_failure_blocks_new_entry(self):
