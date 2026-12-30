@@ -16,6 +16,7 @@ reached the phone.
 
 import os
 import json
+import hashlib
 import time
 import threading
 import urllib.request
@@ -33,6 +34,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BINANCE_SYMBOL = os.environ.get("BINANCE_SYMBOL", "BTCUSDT")
 BINANCE_INTERVAL = os.environ.get("BINANCE_INTERVAL", "5m")
 BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+BINANCE_TICKER_URL = "https://data-api.binance.vision/api/v3/ticker/price"
 CANDLE_LIMIT = 150
 
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
@@ -40,6 +42,15 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_MAX_RETRIES = max(1, int(os.environ.get("NTFY_MAX_RETRIES", "3")))
 NTFY_RETRY_DELAY_SECONDS = max(1, int(os.environ.get("NTFY_RETRY_DELAY_SECONDS", "5")))
 NTFY_MAX_BACKOFF_SECONDS = 30
+# A 429 cooldown is shared by all notification types and survives scan iterations.
+NTFY_COOLDOWN_FALLBACK_SECONDS = 300
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+DURABLE_STATE_REQUIRED = os.environ.get("GTI_REQUIRE_DURABLE_STATE", "false").lower() in ("1", "true", "yes")
+PERSISTENCE_CONFIGURED = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+PERSISTENCE_HEALTHY = not DURABLE_STATE_REQUIRED and not PERSISTENCE_CONFIGURED
+PERSISTENCE_ERROR = None
 
 # Scan the market every 1 minute for tighter, more responsive entries.
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "60"))
@@ -52,6 +63,7 @@ MIN_SIGNAL_NOTIFY_INTERVAL_SECONDS = int(
 
 SWING_LOOKBACK = 3   # candles each side required to confirm a swing high/low
 MIN_RR = 2.0         # minimum reward:risk enforced on generated trade levels
+MIN_CONFIDENCE = max(0.0, min(100.0, float(os.environ.get("MIN_CONFIDENCE", "80.0"))))
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +84,10 @@ class State:
         "updated": "--:--:-- UTC",
     }
     last_error = None
+    live_price = None
+    live_price_updated = None
+    live_price_age_seconds = None
+    ntfy_cooldown_until = 0.0
 
     # The currently "open" trade this service is tracking (from the last
     # BUY/SELL notification it sent). None if no trade is being tracked.
@@ -80,6 +96,7 @@ class State:
     # Record of how the most recent trade ended, so the outcome is
     # visible via /health even if the push notification itself failed
     # to reach the phone.
+    pending_exit = None
     last_closed_trade = None
 
     # Separate successful notification and retry timestamps.
@@ -101,6 +118,179 @@ class State:
 
 
 # ---------------------------------------------------------------------------
+# Supabase durable state + transactional notification outbox
+# ---------------------------------------------------------------------------
+def _supabase_rpc(function_name, payload=None, timeout=10):
+    if not PERSISTENCE_CONFIGURED:
+        raise RuntimeError("Supabase durable persistence is not configured.")
+    if not SUPABASE_URL.startswith("https://"):
+        raise RuntimeError("SUPABASE_URL must be the project HTTPS base URL.")
+    base = SUPABASE_URL
+    if base.endswith("/rest/v1"):
+        base = base[:-len("/rest/v1")]
+    url = f"{base}/rest/v1/rpc/{function_name}"
+    body = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={
+            # New sb_secret_* API keys are not JWTs. Send them only as
+            # the apikey credential; never put them in Authorization: Bearer.
+            "apikey": SUPABASE_SERVICE_ROLE_KEY,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        raw = response.read()
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+
+def _utc_iso_from_epoch(epoch):
+    if not epoch:
+        return None
+    return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
+
+
+def _epoch_from_utc_iso(value):
+    if not value:
+        return 0.0
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _runtime_snapshot():
+    return {
+        "active_trade": State.active_trade,
+        "pending_exit": State.pending_exit,
+        "last_closed_trade": State.last_closed_trade,
+        "last_entry_notification": State.last_entry_notification,
+        "last_signal_notify_ts": State.last_signal_notify_ts,
+        "last_signal_attempt_ts": State.last_signal_attempt_ts,
+        "ntfy_delivery": State.ntfy_delivery,
+    }
+
+
+def persist_runtime_state():
+    global PERSISTENCE_HEALTHY, PERSISTENCE_ERROR
+    if not PERSISTENCE_CONFIGURED:
+        if DURABLE_STATE_REQUIRED:
+            PERSISTENCE_HEALTHY = False
+            PERSISTENCE_ERROR = "Supabase durable persistence is required but not configured."
+            return False
+        return True
+    try:
+        _supabase_rpc("gti_runtime_save", {
+            "p_state": _runtime_snapshot(),
+            "p_ntfy_cooldown_until": _utc_iso_from_epoch(State.ntfy_cooldown_until),
+        })
+        PERSISTENCE_HEALTHY = True
+        PERSISTENCE_ERROR = None
+        return True
+    except Exception as exc:
+        PERSISTENCE_HEALTHY = False
+        PERSISTENCE_ERROR = str(exc)
+        print(f"[DURABLE STATE ERROR] Save failed: {exc}")
+        return False
+
+
+def restore_runtime_state():
+    global PERSISTENCE_HEALTHY, PERSISTENCE_ERROR
+    if not PERSISTENCE_CONFIGURED:
+        if DURABLE_STATE_REQUIRED:
+            PERSISTENCE_HEALTHY = False
+            PERSISTENCE_ERROR = "Supabase durable persistence is required but not configured."
+            raise RuntimeError(PERSISTENCE_ERROR)
+        PERSISTENCE_HEALTHY = True
+        return {"restored": False, "configured": False}
+    try:
+        data = _supabase_rpc("gti_runtime_load") or {}
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        saved = data.get("state") or {}
+        State.active_trade = saved.get("active_trade")
+        State.pending_exit = saved.get("pending_exit")
+        State.last_closed_trade = saved.get("last_closed_trade")
+        State.last_entry_notification = saved.get("last_entry_notification")
+        # Reconcile the crash window where ntfy was accepted and the outbox
+        # marked accepted, but the follow-up runtime snapshot write failed.
+        accepted_ids = set(data.get("accepted_exit_ids") or [])
+        if State.pending_exit and State.pending_exit.get("event_id") in accepted_ids:
+            accepted_pending = State.pending_exit
+            State.last_closed_trade = {
+                **(accepted_pending.get("trade") or {}),
+                "outcome": accepted_pending.get("outcome"),
+                "exit_price": accepted_pending.get("exit_price"),
+                "notified": True,
+                "triggered_at": accepted_pending.get("triggered_at"),
+                "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }
+            State.pending_exit = None
+            State.active_trade = None
+        State.last_signal_notify_ts = float(saved.get("last_signal_notify_ts") or 0.0)
+        State.last_signal_attempt_ts = float(saved.get("last_signal_attempt_ts") or 0.0)
+        if saved.get("ntfy_delivery"):
+            State.ntfy_delivery.update(saved["ntfy_delivery"])
+        State.ntfy_cooldown_until = _epoch_from_utc_iso(data.get("ntfy_cooldown_until"))
+        # Rehydrate any durable outbox event even if the state snapshot was
+        # written immediately before a process crash.
+        pending = data.get("pending_exits") or []
+        if pending and State.pending_exit is None:
+            item = pending[0]
+            payload = item.get("payload") or {}
+            State.pending_exit = {
+                **payload,
+                "event_id": item.get("event_id"),
+                "trade_id": item.get("trade_id"),
+            }
+            if State.active_trade is None:
+                State.active_trade = State.pending_exit.get("trade")
+        PERSISTENCE_HEALTHY = True
+        PERSISTENCE_ERROR = None
+        return {"restored": True, "pending_exits": len(pending)}
+    except Exception as exc:
+        PERSISTENCE_HEALTHY = False
+        PERSISTENCE_ERROR = str(exc)
+        print(f"[DURABLE STATE ERROR] Restore failed: {exc}")
+        raise
+
+
+def _exit_event_identity(pending):
+    trade = pending["trade"]
+    stable = "|".join(str(trade.get(k, "")) for k in
+                      ("symbol", "direction", "entry", "opened_at"))
+    raw = f"{stable}|{pending['outcome']}|{pending['triggered_at']}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def persist_pending_exit(pending):
+    event_id = pending.get("event_id") or _exit_event_identity(pending)
+    trade = pending["trade"]
+    trade_id = hashlib.sha256(
+        "|".join(str(trade.get(k, "")) for k in
+                 ("symbol", "direction", "entry", "opened_at")).encode("utf-8")
+    ).hexdigest()
+    payload = {k: v for k, v in pending.items() if k not in ("event_id", "trade_id")}
+    _supabase_rpc("gti_exit_enqueue", {
+        "p_event_id": event_id, "p_trade_id": trade_id, "p_payload": payload,
+    })
+    pending["event_id"] = event_id
+    pending["trade_id"] = trade_id
+    return event_id
+
+
+def persist_exit_attempt(event_id, error=None):
+    _supabase_rpc("gti_exit_attempt", {"p_event_id": event_id, "p_error": error})
+
+
+def persist_exit_accepted(event_id):
+    _supabase_rpc("gti_exit_accept", {"p_event_id": event_id})
+
+
+# ---------------------------------------------------------------------------
 # Binance market data
 # ---------------------------------------------------------------------------
 def fetch_klines(symbol=BINANCE_SYMBOL, interval=BINANCE_INTERVAL, limit=CANDLE_LIMIT):
@@ -109,6 +299,12 @@ def fetch_klines(symbol=BINANCE_SYMBOL, interval=BINANCE_INTERVAL, limit=CANDLE_
 
     with urllib.request.urlopen(req, timeout=15) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
+
+    # Binance returns the currently-forming candle as the final row. Exclude it.
+    now_ms = int(time.time() * 1000)
+    raw = [row for row in raw if int(row[6]) < now_ms]
+    if len(raw) < (SWING_LOOKBACK * 2 + 5):
+        raise RuntimeError("Insufficient closed Binance candles after filtering the live candle.")
 
     candles = []
     for row in raw:
@@ -122,6 +318,18 @@ def fetch_klines(symbol=BINANCE_SYMBOL, interval=BINANCE_INTERVAL, limit=CANDLE_
             "close_time": row[6],
         })
     return candles
+
+
+def fetch_live_price(symbol=BINANCE_SYMBOL):
+    """Fetch the independent Binance ticker price; caller timestamps receipt."""
+    url = f"{BINANCE_TICKER_URL}?symbol={symbol}"
+    req = urllib.request.Request(url, headers={"User-Agent": "gti-ai-render/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    price = float(payload["price"])
+    if not (price > 0.0):
+        raise RuntimeError("Binance ticker returned a non-positive live price.")
+    return price
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +542,7 @@ def _record_ntfy_result(status, attempts, error=None, http_status=None):
     data["last_error"] = str(error) if error else None
     data["last_http_status"] = http_status
     data["last_attempt_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    if status == "delivered":
+    if status == "accepted":
         data["successes"] += 1
         data["last_success_at"] = data["last_attempt_at"]
     else:
@@ -345,73 +553,53 @@ def send_ntfy(title, message, priority="3", tag="hourglass"):
     if not NTFY_TOPIC:
         error = "NTFY_TOPIC is missing; refusing to send to an unintended default topic."
         print(f"[NTFY CONFIG ERROR] {error}")
-        _record_ntfy_result("configuration_error", 0, error=error)
+        _record_ntfy_result("rejected", 0, error=error)
+        return False
+
+    # Never hammer ntfy after a server-issued rate limit. The cooldown is
+    # shared by entries and exits and checked on every subsequent scan.
+    now_ts = time.time()
+    if now_ts < State.ntfy_cooldown_until:
+        remaining = State.ntfy_cooldown_until - now_ts
+        print(f"[NTFY COOLDOWN] Suppressed notification; retry in {remaining:.1f}s")
         return False
 
     url = f"{NTFY_SERVER}/{NTFY_TOPIC}"
-    last_error = None
-    last_http_status = None
-    attempts_made = 0
-
-    for attempt in range(1, NTFY_MAX_RETRIES + 1):
-        attempts_made = attempt
-        req = urllib.request.Request(
-            url,
-            data=message.encode("utf-8"),
-            method="POST",
-            headers={"Title": title, "Priority": priority, "Tags": tag},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                print(f"[NTFY] Accepted by {NTFY_SERVER}/{NTFY_TOPIC} — HTTP {resp.status} (attempt {attempt})")
-                _record_ntfy_result("delivered", attempt, http_status=resp.status)
-                return True
-        except urllib.error.HTTPError as exc:
-            last_error, last_http_status = exc, exc.code
-            if exc.code == 429:
-                State.ntfy_delivery["rate_limited"] += 1
-                retry_after = _retry_after_seconds((exc.headers or {}).get("Retry-After"))
-                delay = retry_after if retry_after is not None else min(
-                    NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                    NTFY_MAX_BACKOFF_SECONDS,
-                )
-                print(f"[NTFY 429] Rate limited (attempt {attempt}/{NTFY_MAX_RETRIES}); retry delay={delay:.1f}s")
-                if delay > NTFY_MAX_BACKOFF_SECONDS:
-                    print("[NTFY 429] Retry-After exceeds wait limit; stopping retries.")
-                    break
-                if attempt < NTFY_MAX_RETRIES:
-                    time.sleep(delay)
-                    continue
-            elif exc.code in (408, 425, 500, 502, 503, 504):
-                delay = min(
-                    NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                    NTFY_MAX_BACKOFF_SECONDS,
-                )
-                print(f"[NTFY HTTP {exc.code}] Retryable failure; attempt {attempt}/{NTFY_MAX_RETRIES}, wait={delay}s")
-                if attempt < NTFY_MAX_RETRIES:
-                    time.sleep(delay)
-                    continue
-            else:
-                print(f"[NTFY HTTP {exc.code}] Non-retryable delivery failure: {exc}")
-                break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_error = exc
-            delay = min(
-                NTFY_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
-                NTFY_MAX_BACKOFF_SECONDS,
-            )
-            print(f"[NTFY NETWORK ERROR] Attempt {attempt}/{NTFY_MAX_RETRIES} failed: {exc}")
-            if attempt < NTFY_MAX_RETRIES:
-                time.sleep(delay)
-                continue
-        except Exception as exc:
-            last_error = exc
-            print(f"[NTFY ERROR] Unexpected non-retryable failure: {exc}")
-            break
-
-    print(f"[NTFY ERROR] Delivery failed after {attempts_made} attempt(s).")
-    _record_ntfy_result("failed", attempts_made, error=last_error, http_status=last_http_status)
-    return False
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        method="POST",
+        headers={"Title": title, "Priority": priority, "Tags": tag},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"[NTFY] Accepted by {NTFY_SERVER}/{NTFY_TOPIC} — HTTP {resp.status}")
+            _record_ntfy_result("accepted", 1, http_status=resp.status)
+            return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            State.ntfy_delivery["rate_limited"] += 1
+            retry_after = _retry_after_seconds((exc.headers or {}).get("Retry-After"))
+            cooldown = retry_after if retry_after is not None else NTFY_COOLDOWN_FALLBACK_SECONDS
+            cooldown = max(NTFY_COOLDOWN_FALLBACK_SECONDS, cooldown)
+            State.ntfy_cooldown_until = time.time() + cooldown
+            # Persist the absolute deadline so restart cannot erase Retry-After.
+            if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+                print("[NTFY 429] Cooldown persistence failed; durable mode is unhealthy.")
+            print(f"[NTFY 429] Rejected; global cooldown={cooldown:.1f}s")
+            _record_ntfy_result("rejected", 1, error="HTTP 429 rate limited", http_status=429)
+        else:
+            _record_ntfy_result("rejected", 1, error=exc, http_status=exc.code)
+            print(f"[NTFY HTTP {exc.code}] Rejected notification: {exc}")
+        return False
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _record_ntfy_result("unknown", 1, error=exc)
+        print(f"[NTFY UNKNOWN] Network outcome cannot be confirmed: {exc}")
+        return False
+    except Exception as exc:
+        _record_ntfy_result("unknown", 1, error=exc)
+        print(f"[NTFY UNKNOWN] Unexpected outcome cannot be confirmed: {exc}")
+        return False
 
 
 def send_entry_notification(signal):
@@ -451,13 +639,12 @@ def send_exit_notification(trade, outcome, current_price):
 # Trade tracking — checks the open trade against the latest price every scan
 # ---------------------------------------------------------------------------
 def check_active_trade(current_price):
-    """Returns True if the trade closed this scan (TP/SL hit)."""
+    """Returns True only when a triggered exit notification is accepted."""
     trade = State.active_trade
     if not trade:
         return False
 
     outcome = None
-
     if trade["direction"] == "BUY":
         if current_price <= trade["stop_loss"]:
             outcome = "SL_HIT"
@@ -469,31 +656,76 @@ def check_active_trade(current_price):
         elif current_price <= trade["take_profit"]:
             outcome = "TP_HIT"
 
-    if outcome:
-        print(f"[TRADE] {outcome} — {trade['direction']} @ {trade['entry']} (price {current_price})")
-
-        # Any failure in send_exit_notification (network issue, encoding
-        # bug, etc.) must NEVER leave active_trade permanently stuck —
-        # that would silently block all future signals forever. The
-        # trade is always closed and recorded regardless of whether the
-        # push notification itself succeeded.
-        delivered = False
-        try:
-            delivered = send_exit_notification(trade, outcome, current_price)
-        except Exception as exc:
-            print(f"[NTFY ERROR] send_exit_notification crashed: {exc}")
-
-        State.last_closed_trade = {
-            **trade,
+    # Preserve the trigger across price retracements. This is in-memory
+    # protection only; it is not durable across process restarts.
+    if State.pending_exit is None and outcome:
+        State.pending_exit = {
+            "trade": dict(trade),
             "outcome": outcome,
             "exit_price": current_price,
-            "notified": delivered,
-            "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "triggered_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
-        State.active_trade = None
-        return True
+        print(f"[TRADE] {outcome} — {trade['direction']} @ {trade['entry']} (price {current_price})")
 
-    return False
+    pending = State.pending_exit
+    if pending is None:
+        return False
+
+    # Persist the exit event before contacting ntfy. Stable event identity and
+    # the unique outbox key suppress duplicate event creation across restarts.
+    if PERSISTENCE_CONFIGURED:
+        try:
+            persist_pending_exit(pending)
+            if not persist_runtime_state():
+                raise RuntimeError(PERSISTENCE_ERROR or "runtime snapshot persistence failed")
+        except Exception as exc:
+            print(f"[EXIT DURABILITY BLOCK] Exit retained; notification not sent: {exc}")
+            return False
+    elif DURABLE_STATE_REQUIRED:
+        print("[EXIT DURABILITY BLOCK] Supabase is required but unavailable.")
+        return False
+
+    try:
+        delivered = send_exit_notification(
+            pending["trade"], pending["outcome"], pending["exit_price"]
+        )
+    except Exception as exc:
+        delivered = False
+        print(f"[NTFY ERROR] send_exit_notification crashed: {exc}")
+
+    if PERSISTENCE_CONFIGURED and pending.get("event_id"):
+        try:
+            persist_exit_attempt(pending["event_id"], None if delivered else "ntfy not accepted")
+        except Exception as exc:
+            print(f"[OUTBOX UPDATE ERROR] Could not record attempt: {exc}")
+            return False
+
+    if not delivered:
+        print("[EXIT PENDING] ntfy did not accept exit; retaining trade and retrying next scan.")
+        return False
+
+    if PERSISTENCE_CONFIGURED:
+        try:
+            persist_exit_accepted(pending["event_id"])
+        except Exception as exc:
+            print(f"[EXIT ACCEPTANCE DURABILITY ERROR] Retaining pending exit for retry: {exc}")
+            return False
+
+    State.last_closed_trade = {
+        **pending["trade"],
+        "outcome": pending["outcome"],
+        "exit_price": pending["exit_price"],
+        "notified": True,
+        "triggered_at": pending["triggered_at"],
+        "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+    }
+    State.pending_exit = None
+    State.active_trade = None
+    if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+        # The outbox acceptance is durable; runtime snapshot can be rebuilt
+        # from accepted outbox plus prior state on next reconciliation.
+        print("[DURABLE STATE WARNING] Exit accepted in outbox; runtime snapshot update failed.")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -503,11 +735,27 @@ def scan_once():
     try:
         candles = fetch_klines()
         result = analyze(candles)
-        current_price = candles[-1]["close"]
-        now = datetime.now(timezone.utc)
+        current_price = fetch_live_price()
+        received_at = datetime.now(timezone.utc)
+        received_ts = time.time()
+        now = received_at
         result["updated"] = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+        # Keep strategy output intact, but independently enforce the entry
+        # authorization threshold before any entry notification or trade tracking.
+        directional = result.get("decision") in ("BUY", "SELL")
+        confidence = float(result.get("confidence", 0.0) or 0.0)
+        result["entry_authorized"] = bool(directional and confidence >= MIN_CONFIDENCE)
+        if not directional:
+            result["authorization_reason"] = "NO_DIRECTIONAL_SIGNAL"
+        elif confidence < MIN_CONFIDENCE:
+            result["authorization_reason"] = "CONFIDENCE_BELOW_MINIMUM"
+        else:
+            result["authorization_reason"] = "AUTHORIZED"
 
         with State.lock:
+            State.live_price = current_price
+            State.live_price_updated = received_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            State.live_price_age_seconds = 0.0
             State.last_signal = result
             State.last_error = None
 
@@ -515,8 +763,12 @@ def scan_once():
             #    always fires immediately, bypassing the notify throttle.
             check_active_trade(current_price)
 
-            # 2. Consider a new entry notification.
-            if result["decision"] in ("BUY", "SELL") and State.active_trade is None:
+            # 2. Consider a new entry notification. Fail closed when durable
+            # state is required but not configured or currently unavailable.
+            durability_ok = (not DURABLE_STATE_REQUIRED) or (
+                PERSISTENCE_CONFIGURED and PERSISTENCE_HEALTHY
+            )
+            if result["entry_authorized"] and State.active_trade is None and durability_ok:
                 current_ts = time.time()
                 since_success = current_ts - State.last_signal_notify_ts
                 since_attempt = current_ts - State.last_signal_attempt_ts
@@ -552,6 +804,8 @@ def scan_once():
                             "opened_at": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
                             "entry_notified": True,
                         }
+                        if PERSISTENCE_CONFIGURED and not persist_runtime_state():
+                            print("[ENTRY DURABILITY ERROR] Active trade could not be persisted.")
                     else:
                         print("[TRADE TRACKING] Notification failed; no active trade created.")
 
@@ -559,6 +813,13 @@ def scan_once():
                     print("[THROTTLE] Successful notification cooldown is active.")
                 else:
                     print("[RETRY THROTTLE] Waiting for the next scan interval.")
+            elif result["entry_authorized"] and not durability_ok:
+                print("[ENTRY BLOCKED] Durable state unavailable; refusing new entry.")
+            elif result["decision"] in ("BUY", "SELL") and not result["entry_authorized"]:
+                print(
+                    f"[ENTRY BLOCKED] {result['decision']} confidence "
+                    f"{confidence:.1f}% is below MIN_CONFIDENCE {MIN_CONFIDENCE:.1f}%."
+                )
 
         print("[SCAN]", json.dumps(result, ensure_ascii=False))
 
@@ -599,8 +860,22 @@ class ServiceHandler(BaseHTTPRequestHandler):
                     "last_error": State.last_error,
                     "active_trade": State.active_trade,
                     "last_closed_trade": State.last_closed_trade,
+                    "pending_exit": State.pending_exit,
                     "last_entry_notification": State.last_entry_notification,
                     "ntfy_delivery": State.ntfy_delivery,
+                    "live_price": State.live_price,
+                    "live_price_updated": State.live_price_updated,
+                    "live_price_age_seconds": (
+                        max(0.0, time.time() - datetime.strptime(
+                            State.live_price_updated, "%Y-%m-%d %H:%M:%S UTC"
+                        ).replace(tzinfo=timezone.utc).timestamp())
+                        if State.live_price_updated else None
+                    ),
+                    "ntfy_cooldown_remaining_seconds": max(0.0, State.ntfy_cooldown_until - time.time()),
+                    "durable_state_configured": PERSISTENCE_CONFIGURED,
+                    "durable_state_required": DURABLE_STATE_REQUIRED,
+                    "durable_state_healthy": PERSISTENCE_HEALTHY,
+                    "durable_state_error": PERSISTENCE_ERROR,
                     "updated": State.last_signal["updated"],
                 })
             return
@@ -634,6 +909,14 @@ def main():
     print(f"Entry notify every: min {MIN_SIGNAL_NOTIFY_INTERVAL_SECONDS}s apart")
     print(f"NTFY topic        : {NTFY_TOPIC}")
     print("=" * 60)
+
+    if DURABLE_STATE_REQUIRED and not PERSISTENCE_CONFIGURED:
+        raise RuntimeError("GTI_REQUIRE_DURABLE_STATE is enabled but Supabase URL/key are missing.")
+    if PERSISTENCE_CONFIGURED:
+        restore_runtime_state()
+        print("[DURABLE STATE] Supabase state restored successfully.")
+    elif DURABLE_STATE_REQUIRED:
+        raise RuntimeError("Durable state required; refusing to start.")
 
     scanner_thread = threading.Thread(target=scan_loop, daemon=True)
     scanner_thread.start()
