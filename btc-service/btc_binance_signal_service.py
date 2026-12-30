@@ -214,6 +214,21 @@ def restore_runtime_state():
         State.pending_exit = saved.get("pending_exit")
         State.last_closed_trade = saved.get("last_closed_trade")
         State.last_entry_notification = saved.get("last_entry_notification")
+        # Reconcile the crash window where ntfy was accepted and the outbox
+        # marked accepted, but the follow-up runtime snapshot write failed.
+        accepted_ids = set(data.get("accepted_exit_ids") or [])
+        if State.pending_exit and State.pending_exit.get("event_id") in accepted_ids:
+            accepted_pending = State.pending_exit
+            State.last_closed_trade = {
+                **(accepted_pending.get("trade") or {}),
+                "outcome": accepted_pending.get("outcome"),
+                "exit_price": accepted_pending.get("exit_price"),
+                "notified": True,
+                "triggered_at": accepted_pending.get("triggered_at"),
+                "closed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }
+            State.pending_exit = None
+            State.active_trade = None
         State.last_signal_notify_ts = float(saved.get("last_signal_notify_ts") or 0.0)
         State.last_signal_attempt_ts = float(saved.get("last_signal_attempt_ts") or 0.0)
         if saved.get("ntfy_delivery"):
