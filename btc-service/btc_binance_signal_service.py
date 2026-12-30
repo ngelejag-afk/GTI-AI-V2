@@ -55,6 +55,7 @@ MIN_SIGNAL_NOTIFY_INTERVAL_SECONDS = int(
 
 SWING_LOOKBACK = 3   # candles each side required to confirm a swing high/low
 MIN_RR = 2.0         # minimum reward:risk enforced on generated trade levels
+MIN_CONFIDENCE = max(0.0, min(100.0, float(os.environ.get("MIN_CONFIDENCE", "80.0"))))
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +511,17 @@ def scan_once():
         received_ts = time.time()
         now = received_at
         result["updated"] = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+        # Keep strategy output intact, but independently enforce the entry
+        # authorization threshold before any entry notification or trade tracking.
+        directional = result.get("decision") in ("BUY", "SELL")
+        confidence = float(result.get("confidence", 0.0) or 0.0)
+        result["entry_authorized"] = bool(directional and confidence >= MIN_CONFIDENCE)
+        if not directional:
+            result["authorization_reason"] = "NO_DIRECTIONAL_SIGNAL"
+        elif confidence < MIN_CONFIDENCE:
+            result["authorization_reason"] = "CONFIDENCE_BELOW_MINIMUM"
+        else:
+            result["authorization_reason"] = "AUTHORIZED"
 
         with State.lock:
             State.live_price = current_price
@@ -523,7 +535,7 @@ def scan_once():
             check_active_trade(current_price)
 
             # 2. Consider a new entry notification.
-            if result["decision"] in ("BUY", "SELL") and State.active_trade is None:
+            if result["entry_authorized"] and State.active_trade is None:
                 current_ts = time.time()
                 since_success = current_ts - State.last_signal_notify_ts
                 since_attempt = current_ts - State.last_signal_attempt_ts
@@ -566,6 +578,11 @@ def scan_once():
                     print("[THROTTLE] Successful notification cooldown is active.")
                 else:
                     print("[RETRY THROTTLE] Waiting for the next scan interval.")
+            elif result["decision"] in ("BUY", "SELL") and not result["entry_authorized"]:
+                print(
+                    f"[ENTRY BLOCKED] {result['decision']} confidence "
+                    f"{confidence:.1f}% is below MIN_CONFIDENCE {MIN_CONFIDENCE:.1f}%."
+                )
 
         print("[SCAN]", json.dumps(result, ensure_ascii=False))
 
